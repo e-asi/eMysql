@@ -1,5 +1,5 @@
 //! `eMysql` CLI 协议与 SQL 构建自检入口。
-module main.
+module emysql_cli.
 import mysql_proto.
 import mysql_sql.
 import std.io.
