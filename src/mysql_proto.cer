@@ -1,0 +1,668 @@
+//! MySQL Wire Protocol v10 纯 `.cer` 编解码与密码学认证引擎。
+//!
+//! 完整实现：
+//! - 4 字节包头（3 字节小端长度 + 1 字节 `seq_id`）组帧与 TCP 精确读写；
+//! - `lenenc_int` / `lenenc_str` / `nul_str` 零歧义编解码；
+//! - Server `HandshakeV10` 与 Client `HandshakeResponse41` 双向编解码；
+//! - `mysql_native_password`（双 SHA-1 异或挑战）与 `caching_sha2_password`（三轮 SHA-256 异或挑战）；
+//! - `COM_PING`、`COM_QUERY`、`COM_STMT_PREPARE`、`COM_STMT_EXECUTE`（含 NULL-bitmap 与参数类型绑定）、`COM_STMT_CLOSE`、`COM_QUIT`；
+//! - `OK_Packet`、`ERR_Packet`、`StmtPrepareOk` 与 Text ResultSet 列定义及数据行解析。
+module mysql_proto.
+import std.binary.
+import std.crypto.
+import std.io_lib.
+import std.maps.
+import std.string.
+import std.tcp.
+import std.vec.
+export_all.
+
+struct HandshakeV10 {
+    protocol_version: u64,
+    server_version: String,
+    connection_id: u64,
+    scramble: Binary,
+    capability_flags: u64,
+    character_set: u64,
+    status_flags: u64,
+    auth_plugin_name: String
+}
+
+struct HandshakeResponse41 {
+    capability_flags: u64,
+    max_packet_size: u64,
+    character_set: u64,
+    username: String,
+    auth_response: Binary,
+    database: String,
+    auth_plugin_name: String
+}
+
+struct OkPacket {
+    affected_rows: u64,
+    last_insert_id: u64,
+    status_flags: u64,
+    warnings: u64
+}
+
+struct ErrPacket {
+    error_code: u64,
+    sql_state: String,
+    message: String
+}
+
+struct StmtPrepareOk {
+    stmt_id: u64,
+    num_columns: u64,
+    num_params: u64
+}
+
+struct QueryResult {
+    affected_rows: u64,
+    last_insert_id: u64,
+    columns: Vec<String>,
+    rows: Vec<Map<String, Option<String>>>
+}
+
+enum SqlParam {
+    Null,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(String),
+    JsonText(String)
+}
+
+u64_to_s(v: u64): String -> io_lib:format("~p", [v]).
+i64_to_s(v: i64): String -> io_lib:format("~p", [v]).
+f64_to_s(v: f64): String -> io_lib:format("~p", [v]).
+
+// ==================== 基础小端与变长整数编解码 ====================
+
+encode_u16_le(v: u64): Binary ->
+    b0 = v band 255,
+    b1 = (v bsr 8) band 255,
+    <<b0:8, b1:8>>.
+
+encode_u24_le(v: u64): Binary ->
+    b0 = v band 255,
+    b1 = (v bsr 8) band 255,
+    b2 = (v bsr 16) band 255,
+    <<b0:8, b1:8, b2:8>>.
+
+encode_u32_le(v: u64): Binary ->
+    b0 = v band 255,
+    b1 = (v bsr 8) band 255,
+    b2 = (v bsr 16) band 255,
+    b3 = (v bsr 24) band 255,
+    <<b0:8, b1:8, b2:8, b3:8>>.
+
+encode_u64_le(v: u64): Binary ->
+    b0 = v band 255,
+    b1 = (v bsr 8) band 255,
+    b2 = (v bsr 16) band 255,
+    b3 = (v bsr 24) band 255,
+    b4 = (v bsr 32) band 255,
+    b5 = (v bsr 40) band 255,
+    b6 = (v bsr 48) band 255,
+    b7 = (v bsr 56) band 255,
+    <<b0:8, b1:8, b2:8, b3:8, b4:8, b5:8, b6:8, b7:8>>.
+
+encode_i64_le(v: i64): Binary ->
+    be = <<v:64/big-signed>>,
+    b0 = be[7],
+    b1 = be[6],
+    b2 = be[5],
+    b3 = be[4],
+    b4 = be[3],
+    b5 = be[2],
+    b6 = be[1],
+    b7 = be[0],
+    <<b0:8, b1:8, b2:8, b3:8, b4:8, b5:8, b6:8, b7:8>>.
+
+read_u16_le(bin: Binary, off: u64): u64 ->
+    bin[off] bor (bin[off + 1] bsl 8).
+
+read_u24_le(bin: Binary, off: u64): u64 ->
+    bin[off] bor (bin[off + 1] bsl 8) bor (bin[off + 2] bsl 16).
+
+read_u32_le(bin: Binary, off: u64): u64 ->
+    bin[off] bor (bin[off + 1] bsl 8) bor (bin[off + 2] bsl 16) bor (bin[off + 3] bsl 24).
+
+read_u64_le(bin: Binary, off: u64): u64 ->
+    bin[off]
+        bor (bin[off + 1] bsl 8)
+        bor (bin[off + 2] bsl 16)
+        bor (bin[off + 3] bsl 24)
+        bor (bin[off + 4] bsl 32)
+        bor (bin[off + 5] bsl 40)
+        bor (bin[off + 6] bsl 48)
+        bor (bin[off + 7] bsl 56).
+
+encode_lenenc_int(v: u64): Result<Binary, String> ->
+    if v < 251 ->
+        return Ok(<<v:8>>)
+    end,
+    if v < 65536 ->
+        return binary:concat(<<252:8>>, encode_u16_le(v))
+    end,
+    if v < 16777216 ->
+        return binary:concat(<<253:8>>, encode_u24_le(v))
+    end,
+    binary:concat(<<254:8>>, encode_u64_le(v)).
+
+decode_lenenc_int(bin: Binary, off: u64): Result<{u64, u64}, String> ->
+    n = len(bin),
+    if off >= n -> return Err("unexpected EOF in lenenc_int") end,
+    first = bin[off],
+    if first < 251 ->
+        return Ok({first, off + 1})
+    end,
+    if first == 252 ->
+        if off + 3 > n -> return Err("truncated 2-byte lenenc_int") end,
+        return Ok({read_u16_le(bin, off + 1), off + 3})
+    end,
+    if first == 253 ->
+        if off + 4 > n -> return Err("truncated 3-byte lenenc_int") end,
+        return Ok({read_u24_le(bin, off + 1), off + 4})
+    end,
+    if first == 254 ->
+        if off + 9 > n -> return Err("truncated 8-byte lenenc_int") end,
+        return Ok({read_u64_le(bin, off + 1), off + 9})
+    end,
+    Err("invalid lenenc_int prefix 0xfb/0xff").
+
+encode_lenenc_bytes(raw: Binary): Result<Binary, String> ->
+    hdr = encode_lenenc_int(len(clone(raw)))?,
+    binary:concat(hdr, raw).
+
+encode_lenenc_str(s: String): Result<Binary, String> ->
+    encode_lenenc_bytes(string:to_binary(s)).
+
+decode_lenenc_bytes(bin: Binary, off: u64): Result<{Option<Binary>, u64}, String> ->
+    n = len(bin),
+    if off >= n -> return Err("unexpected EOF in lenenc_bytes") end,
+    if bin[off] == 251 ->
+        return Ok({None, off + 1})
+    end,
+    {slen, p1} = decode_lenenc_int(clone(bin), off)?,
+    if p1 + slen > n -> return Err("truncated lenenc_bytes payload") end,
+    Ok({Some(binary_slice(bin, p1, p1 + slen)), p1 + slen}).
+
+decode_nul_str(bin: Binary, off: u64): Result<{String, u64}, String> ->
+    n = len(bin),
+    cur = off,
+    while cur < n andalso bin[cur] != 0 {
+        cur += 1
+    },
+    s = binary:to_utf8(binary_slice(bin, off, cur))?,
+    next_off = if cur < n -> cur + 1; _ -> cur end,
+    Ok({s, next_off}).
+
+// ==================== MySQL 4 字节包头帧与 TCP I/O ====================
+
+encode_packet(seq_id: u64, payload: Binary): Result<Binary, String> ->
+    plen = len(clone(payload)),
+    b0 = plen band 255,
+    b1 = (plen bsr 8) band 255,
+    b2 = (plen bsr 16) band 255,
+    sq = seq_id band 255,
+    hdr = <<b0:8, b1:8, b2:8, sq:8>>,
+    binary:concat(hdr, payload).
+
+send_packet_tcp(sock: u64, seq_id: u64, payload: Binary, timeout_ms: u64): Result<u64, String> ->
+    pkt = encode_packet(seq_id, payload)?,
+    tcp:write_timeout(sock, pkt, timeout_ms).
+
+recv_packet_tcp(sock: u64, timeout_ms: u64): Result<{u64, Binary}, String> ->
+    hdr = tcp:recv_exact_timeout(sock, 4, timeout_ms)?,
+    plen = read_u24_le(clone(hdr), 0),
+    seq_id = hdr[3],
+    if plen == 0 ->
+        return Ok({seq_id, <<"">>})
+    end,
+    body = tcp:recv_exact_timeout(sock, plen, timeout_ms)?,
+    Ok({seq_id, body}).
+
+// ==================== 认证插件算法（native_password & caching_sha2_password） ====================
+
+xor_fixed_bytes(a: Binary, b: Binary): Result<Binary, String> ->
+    n = len(clone(a)),
+    if n != len(clone(b)) -> return Err("xor length mismatch") end,
+    parts: Vec<Binary> = vec:new(),
+    i: u64 = 0,
+    while i < n {
+        xb = a[i] bxor b[i],
+        vec:push(parts, <<xb:8>>),
+        i += 1
+    },
+    binary:concat_parts(parts).
+
+/// MySQL `mysql_native_password`：`SHA1(password) XOR SHA1(scramble20 ++ SHA1(SHA1(password)))`。
+auth_native_password(password: String, scramble20: Binary): Result<Binary, String> ->
+    if password == "" -> return Ok(<<"">>) end,
+    pw_bin = string:to_binary(password),
+    stage1 = crypto:hash("sha1", pw_bin)?,
+    stage2 = crypto:hash("sha1", clone(stage1))?,
+    salted = binary:concat(scramble20, stage2)?,
+    stage3 = crypto:hash("sha1", salted)?,
+    xor_fixed_bytes(stage1, stage3).
+
+/// MySQL 8.0 `caching_sha2_password` 快速认证令牌：`SHA256(password) XOR SHA256(SHA256(SHA256(password)) ++ scramble20)`。
+auth_caching_sha2(password: String, scramble20: Binary): Result<Binary, String> ->
+    if password == "" -> return Ok(<<"">>) end,
+    pw_bin = string:to_binary(password),
+    d1 = crypto:sha256(pw_bin)?,
+    d2 = crypto:sha256(clone(d1))?,
+    d3 = crypto:sha256(d2)?,
+    salted = binary:concat(d3, scramble20)?,
+    d4 = crypto:sha256(salted)?,
+    xor_fixed_bytes(d1, d4).
+
+// ==================== HandshakeV10 与 HandshakeResponse41 ====================
+
+/// 标准客户端能力标志：`CLIENT_PROTOCOL_41 (0x200) | CLIENT_SECURE_CONNECTION (0x8000) | CLIENT_CONNECT_WITH_DB (0x08) | CLIENT_PLUGIN_AUTH (0x80000) | CLIENT_DEPRECATE_EOF (0x1000000)`。
+default_client_caps(has_db: bool): u64 ->
+    base: u64 = 512 bor 32768 bor 524288 bor 16777216,
+    if has_db -> base bor 8; _ -> base end.
+
+encode_handshake_v10(hs: HandshakeV10): Result<Binary, String> ->
+    if len(clone(hs.scramble)) < 20 ->
+        return Err("HandshakeV10 requires 20-byte scramble")
+    end,
+    part1 = binary_slice(clone(hs.scramble), 0, 8),
+    part2 = binary_slice(clone(hs.scramble), 8, 20),
+    cap_lo = hs.capability_flags band 65535,
+    cap_hi = (hs.capability_flags bsr 16) band 65535,
+    pv = hs.protocol_version band 255,
+    cs = hs.character_set band 255,
+    auth_len: u64 = 21,
+    zeros10 = <<0:64, 0:16>>,
+    parts: Vec<Binary> = vec:from([
+        <<pv:8>>,
+        string:to_binary(clone(hs.server_version)),
+        <<0:8>>,
+        encode_u32_le(hs.connection_id),
+        part1,
+        <<0:8>>,
+        encode_u16_le(cap_lo),
+        <<cs:8>>,
+        encode_u16_le(hs.status_flags),
+        encode_u16_le(cap_hi),
+        <<auth_len:8>>,
+        zeros10,
+        part2,
+        <<0:8>>,
+        string:to_binary(clone(hs.auth_plugin_name)),
+        <<0:8>>
+    ]),
+    binary:concat_parts(parts).
+
+decode_handshake_v10(payload: Binary): Result<HandshakeV10, String> ->
+    n = len(clone(payload)),
+    if n < 32 -> return Err("HandshakeV10 packet too short") end,
+    pv = payload[0],
+    if pv != 10 -> return Err("unsupported MySQL handshake protocol version ${u64_to_s(pv)}") end,
+    {srv_ver, p1} = decode_nul_str(clone(payload), 1)?,
+    if p1 + 19 > n -> return Err("truncated HandshakeV10 fixed fields") end,
+    conn_id = read_u32_le(clone(payload), p1),
+    part1 = binary_slice(clone(payload), p1 + 4, p1 + 12),
+    // p1 + 12 is filler 0x00
+    cap_lo = read_u16_le(clone(payload), p1 + 13),
+    charset = payload[p1 + 15],
+    status = read_u16_le(clone(payload), p1 + 16),
+    cap_hi = read_u16_le(clone(payload), p1 + 18),
+    caps = cap_lo bor (cap_hi bsl 16),
+    // p1 + 20 is auth_plugin_data_len (1B), p1 + 21..p1 + 31 is 10-byte reserved
+    pos_part2 = p1 + 31,
+    if pos_part2 + 12 > n -> return Err("truncated HandshakeV10 scramble part2") end,
+    part2 = binary_slice(clone(payload), pos_part2, pos_part2 + 12),
+    scramble = binary:concat(part1, part2)?,
+    after_p2 = if pos_part2 + 13 <= n andalso payload[pos_part2 + 12] == 0 -> pos_part2 + 13; _ -> pos_part2 + 12 end,
+    plugin = if after_p2 < n -> begin
+        {pl, _} = decode_nul_str(payload, after_p2)?,
+        pl
+    end; _ -> "mysql_native_password" end,
+    Ok(HandshakeV10 {
+        protocol_version: pv,
+        server_version: srv_ver,
+        connection_id: conn_id,
+        scramble,
+        capability_flags: caps,
+        character_set: charset,
+        status_flags: status,
+        auth_plugin_name: plugin
+    }).
+
+encode_handshake_response_41(resp: HandshakeResponse41): Result<Binary, String> ->
+    cs = resp.character_set band 255,
+    zeros23 = <<0:64, 0:64, 0:56>>,
+    auth_len = len(clone(clone(resp.auth_response))) band 255,
+    parts: Vec<Binary> = vec:from([
+        encode_u32_le(resp.capability_flags),
+        encode_u32_le(resp.max_packet_size),
+        <<cs:8>>,
+        zeros23,
+        string:to_binary(clone(resp.username)),
+        <<0:8>>,
+        <<auth_len:8>>,
+        clone(resp.auth_response)
+    ]),
+    if (resp.capability_flags band 8) != 0 ->
+        vec:push(parts, string:to_binary(clone(resp.database))),
+        vec:push(parts, <<0:8>>)
+    end,
+    if (resp.capability_flags band 524288) != 0 ->
+        vec:push(parts, string:to_binary(clone(resp.auth_plugin_name))),
+        vec:push(parts, <<0:8>>)
+    end,
+    binary:concat_parts(parts).
+
+decode_handshake_response_41(payload: Binary): Result<HandshakeResponse41, String> ->
+    n = len(clone(payload)),
+    if n < 34 -> return Err("HandshakeResponse41 too short") end,
+    caps = read_u32_le(clone(payload), 0),
+    max_pkt = read_u32_le(clone(payload), 4),
+    charset = payload[8],
+    {user, p1} = decode_nul_str(clone(payload), 32)?,
+    if p1 >= n -> return Err("missing auth_response length") end,
+    alen = payload[p1],
+    p2 = p1 + 1 + alen,
+    if p2 > n -> return Err("truncated auth_response") end,
+    auth_resp = binary_slice(clone(payload), p1 + 1, p2),
+    cur = p2,
+    db_name = "",
+    if (caps band 8) != 0 andalso cur < n ->
+        {db_s, p3} = decode_nul_str(clone(payload), cur)?,
+        db_name = db_s,
+        cur = p3
+    end,
+    plugin = "mysql_native_password",
+    if (caps band 524288) != 0 andalso cur < n ->
+        {pl_s, _} = decode_nul_str(payload, cur)?,
+        plugin = pl_s
+    end,
+    Ok(HandshakeResponse41 {
+        capability_flags: caps,
+        max_packet_size: max_pkt,
+        character_set: charset,
+        username: user,
+        auth_response: auth_resp,
+        database: db_name,
+        auth_plugin_name: plugin
+    }).
+
+// ==================== 命令帧与服务端响应帧 ====================
+
+encode_com_ping(): Binary -> <<14:8>>.
+encode_com_quit(): Binary -> <<1:8>>.
+
+encode_com_query(sql: String): Result<Binary, String> ->
+    binary:concat(<<3:8>>, string:to_binary(sql)).
+
+encode_com_stmt_prepare(sql: String): Result<Binary, String> ->
+    binary:concat(<<22:8>>, string:to_binary(sql)).
+
+encode_com_stmt_close(stmt_id: u64): Result<Binary, String> ->
+    binary:concat(<<25:8>>, encode_u32_le(stmt_id)).
+
+/// 构造 `COM_STMT_EXECUTE (0x17)` 二进制协议帧（含 NULL-bitmap、new_params_bound=1、参数类型表与二进制值负载）。
+encode_com_stmt_execute(stmt_id: u64, params: Vec<SqlParam>): Result<Binary, String> ->
+    np = len(clone(params)),
+    parts: Vec<Binary> = vec:from([
+        <<23:8>>,
+        encode_u32_le(stmt_id),
+        <<0:8>>,
+        encode_u32_le(1)
+    ]),
+    if np == 0 ->
+        return binary:concat_parts(parts)
+    end,
+
+    // NULL-bitmap: (np + 7) / 8 字节
+    bm_len = (np + 7) / 8,
+    bm_bytes: Vec<u64> = vec:new(),
+    bi: u64 = 0,
+    while bi < bm_len {
+        vec:push(bm_bytes, 0),
+        bi += 1
+    },
+    pi: u64 = 0,
+    while pi < np {
+        case clone(params[pi]) of
+            SqlParam::Null -> begin
+                byte_pos = pi / 8,
+                bit_pos = pi % 8,
+                bm_bytes[byte_pos] = bm_bytes[byte_pos] bor (1 bsl bit_pos)
+            end;
+            _ -> {}
+        end,
+        pi += 1
+    },
+    bi2: u64 = 0,
+    while bi2 < bm_len {
+        bv = bm_bytes[bi2] band 255,
+        vec:push(parts, <<bv:8>>),
+        bi2 += 1
+    },
+
+    // new-params-bound-flag = 1
+    vec:push(parts, <<1:8>>),
+
+    // Type table (2B per param) & Value stream
+    val_parts: Vec<Binary> = vec:new(),
+    k: u64 = 0,
+    while k < np {
+        case clone(params[k]) of
+            SqlParam::Null ->
+                vec:push(parts, <<6:8, 0:8>>); // MYSQL_TYPE_NULL
+            SqlParam::Int(iv) -> begin
+                vec:push(parts, <<8:8, 0:8>>), // MYSQL_TYPE_LONGLONG
+                vec:push(val_parts, encode_i64_le(iv))
+            end;
+            SqlParam::Bool(bv) -> begin
+                vec:push(parts, <<1:8, 0:8>>), // MYSQL_TYPE_TINY
+                b8: u64 = if bv -> 1; _ -> 0 end,
+                vec:push(val_parts, <<b8:8>>)
+            end;
+            SqlParam::Float(fv) -> begin
+                // 使用 MYSQL_TYPE_VAR_STRING 精确传输十进制浮点表示，零字节序浮点歧义
+                vec:push(parts, <<253:8, 0:8>>),
+                vec:push(val_parts, encode_lenenc_str(f64_to_s(fv))?)
+            end;
+            SqlParam::Text(sv) -> begin
+                vec:push(parts, <<253:8, 0:8>>), // MYSQL_TYPE_VAR_STRING
+                vec:push(val_parts, encode_lenenc_str(sv)?)
+            end;
+            SqlParam::JsonText(jv) -> begin
+                vec:push(parts, <<245:8, 0:8>>), // MYSQL_TYPE_JSON
+                vec:push(val_parts, encode_lenenc_str(jv)?)
+            end
+        end,
+        k += 1
+    },
+
+    vi: u64 = 0,
+    while vi < len(clone(val_parts)) {
+        vec:push(parts, clone(val_parts[vi])),
+        vi += 1
+    },
+    binary:concat_parts(parts).
+
+encode_ok_packet(affected_rows: u64, last_insert_id: u64, status_flags: u64, warnings: u64): Result<Binary, String> ->
+    ar = encode_lenenc_int(affected_rows)?,
+    li = encode_lenenc_int(last_insert_id)?,
+    binary:concat_parts(vec:from([
+        <<0:8>>,
+        ar,
+        li,
+        encode_u16_le(status_flags),
+        encode_u16_le(warnings)
+    ])).
+
+decode_ok_packet(payload: Binary): Result<OkPacket, String> ->
+    if len(clone(payload)) < 7 -> return Err("OK_Packet too short") end,
+    {ar, p1} = decode_lenenc_int(clone(payload), 1)?,
+    {li, p2} = decode_lenenc_int(clone(payload), p1)?,
+    st = if p2 + 2 <= len(clone(payload)) -> read_u16_le(clone(payload), p2); _ -> 0 end,
+    wn = if p2 + 4 <= len(clone(payload)) -> read_u16_le(payload, p2 + 2); _ -> 0 end,
+    Ok(OkPacket { affected_rows: ar, last_insert_id: li, status_flags: st, warnings: wn }).
+
+encode_err_packet(error_code: u64, sql_state: String, message: String): Result<Binary, String> ->
+    st5 = if string:length(clone(sql_state)) == 5 -> sql_state; _ -> "HY000" end,
+    binary:concat_parts(vec:from([
+        <<255:8>>,
+        encode_u16_le(error_code),
+        <<"#">>,
+        string:to_binary(st5),
+        string:to_binary(message)
+    ])).
+
+decode_err_packet(payload: Binary): Result<ErrPacket, String> ->
+    n = len(clone(payload)),
+    if n < 3 orelse payload[0] != 255 -> return Err("not an ERR_Packet") end,
+    code = read_u16_le(clone(payload), 1),
+    if n >= 9 andalso payload[3] == 35 ->
+        st = binary:to_utf8(binary_slice(clone(payload), 4, 9))?,
+        msg = binary:to_utf8(binary_slice(payload, 9, n))?,
+        return Ok(ErrPacket { error_code: code, sql_state: st, message: msg })
+    end,
+    msg2 = binary:to_utf8(binary_slice(payload, 3, n))?,
+    Ok(ErrPacket { error_code: code, sql_state: "HY000", message: msg2 }).
+
+encode_stmt_prepare_ok(stmt_id: u64, num_cols: u64, num_params: u64): Result<Binary, String> ->
+    binary:concat_parts(vec:from([
+        <<0:8>>,
+        encode_u32_le(stmt_id),
+        encode_u16_le(num_cols),
+        encode_u16_le(num_params),
+        <<0:8>>,
+        encode_u16_le(0)
+    ])).
+
+decode_stmt_prepare_ok(payload: Binary): Result<StmtPrepareOk, String> ->
+    if len(clone(payload)) < 12 orelse payload[0] != 0 ->
+        return Err("invalid COM_STMT_PREPARE_OK packet")
+    end,
+    sid = read_u32_le(clone(payload), 1),
+    ncols = read_u16_le(clone(payload), 5),
+    nparams = read_u16_le(payload, 7),
+    Ok(StmtPrepareOk { stmt_id: sid, num_columns: ncols, num_params: nparams }).
+
+/// 编码简化标准 `ColumnDefinition41` 帧（供测试服务端与协议校验使用）。
+encode_column_def_41(col_name: String, col_type: u64): Result<Binary, String> ->
+    ct = col_type band 255,
+    binary:concat_parts(vec:from([
+        encode_lenenc_str("def")?,
+        encode_lenenc_str("")?,
+        encode_lenenc_str("")?,
+        encode_lenenc_str("")?,
+        encode_lenenc_str(clone(col_name))?,
+        encode_lenenc_str(col_name)?,
+        <<12:8>>,
+        encode_u16_le(45), // utf8mb4
+        encode_u32_le(255),
+        <<ct:8>>,
+        encode_u16_le(0),
+        <<0:8, 0:16>>
+    ])).
+
+decode_column_def_name(payload: Binary): Result<String, String> ->
+    {_, p1} = decode_lenenc_bytes(clone(payload), 0)?, // catalog ("def")
+    {_, p2} = decode_lenenc_bytes(clone(payload), p1)?, // schema
+    {_, p3} = decode_lenenc_bytes(clone(payload), p2)?, // table
+    {_, p4} = decode_lenenc_bytes(clone(payload), p3)?, // org_table
+    {name_opt, _} = decode_lenenc_bytes(payload, p4)?,  // name
+    case name_opt of
+        Some(nb) -> binary:to_utf8(nb);
+        None -> Ok("")
+    end.
+
+encode_text_result_row(cells: Vec<Option<String>>): Result<Binary, String> ->
+    parts: Vec<Binary> = vec:new(),
+    i: u64 = 0,
+    while i < len(clone(cells)) {
+        case clone(cells[i]) of
+            None -> vec:push(parts, <<251:8>>);
+            Some(s) -> vec:push(parts, encode_lenenc_str(s)?)
+        end,
+        i += 1
+    },
+    binary:concat_parts(parts).
+
+decode_text_result_row(payload: Binary, columns: Vec<String>): Result<Map<String, Option<String>>, String> ->
+    ncols = len(clone(columns)),
+    row: Map<String, Option<String>> = maps:new(),
+    off: u64 = 0,
+    i: u64 = 0,
+    while i < ncols {
+        {val_opt, next_off} = decode_lenenc_bytes(clone(payload), off)?,
+        off = next_off,
+        str_opt: Option<String> = case val_opt of
+            None -> None;
+            Some(vb) -> Some(binary:to_utf8(vb)?)
+        end,
+        maps:put(row, clone(columns[i]), str_opt),
+        i += 1
+    },
+    Ok(row).
+
+/// 从 TCP 套接字完整读取一次查询响应（自动识别 `OK_Packet`、`ERR_Packet` 与多列 Text ResultSet）。
+read_query_response_tcp(sock: u64, deprecate_eof: bool, timeout_ms: u64): Result<QueryResult, String> ->
+    {_, first} = recv_packet_tcp(sock, timeout_ms)?,
+    if len(clone(first)) == 0 ->
+        return Err("empty MySQL response packet")
+    end,
+    tag = first[0],
+    if tag == 255 ->
+        err = decode_err_packet(first)?,
+        return Err("MySQL ERROR ${u64_to_s(err.error_code)} (${err.sql_state}): ${err.message}")
+    end,
+    if tag == 0 ->
+        okp = decode_ok_packet(first)?,
+        empty_c: Vec<String> = vec:new(),
+        empty_r: Vec<Map<String, Option<String>>> = vec:new(),
+        return Ok(QueryResult {
+            affected_rows: okp.affected_rows,
+            last_insert_id: okp.last_insert_id,
+            columns: empty_c,
+            rows: empty_r
+        })
+    end,
+
+    {col_cnt, _} = decode_lenenc_int(first, 0)?,
+    cols: Vec<String> = vec:new(),
+    ci: u64 = 0,
+    while ci < col_cnt {
+        {_, cdef} = recv_packet_tcp(sock, timeout_ms)?,
+        vec:push(cols, decode_column_def_name(cdef)?),
+        ci += 1
+    },
+    if not deprecate_eof ->
+        // 传统协议列定义后的中间 EOF 帧 (0xfe)
+        {_, _} = recv_packet_tcp(sock, timeout_ms)?
+    end,
+
+    rows: Vec<Map<String, Option<String>>> = vec:new(),
+    reading_rows = true,
+    while reading_rows {
+        {_, rpkt} = recv_packet_tcp(sock, timeout_ms)?,
+        rlen = len(clone(rpkt)),
+        if rlen > 0 andalso rpkt[0] == 255 ->
+            err2 = decode_err_packet(rpkt)?,
+            return Err("MySQL row error ${u64_to_s(err2.error_code)}: ${err2.message}")
+        end,
+        // CLIENT_DEPRECATE_EOF 下末帧可能是 0xfe (< 16MB) 或 0x00 (至少 7 字节 OK_Packet 且非首列空串)
+        if rlen > 0 andalso rpkt[0] == 254 andalso rlen < 16777215 ->
+            reading_rows = false;
+        _ ->
+            vec:push(rows, decode_text_result_row(rpkt, clone(cols))?)
+        end
+    },
+
+    Ok(QueryResult {
+        affected_rows: 0,
+        last_insert_id: 0,
+        columns: cols,
+        rows
+    }).

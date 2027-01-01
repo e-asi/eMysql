@@ -1,0 +1,300 @@
+//! `eMysql` 全量单元测试与真实 TCP Wire Protocol v10 回路验证：
+//! 1. `mysql_native_password` / `caching_sha2_password` 密码学挑战响应、`lenenc` 变长整数与 HandshakeV10 帧级往返；
+//! 2. 参数化 SQL/Upsert/JSON/OR 分组/DDL 构建器与标识符注入拦截测试；
+//! 3. 启动真实本地 TCP Mock MySQL 8.0 v10 并发连接服务 Actor 组 (`127.0.0.1:0`)，验证 `e_mysql:start_pool` 多连接并发握手认证、
+//!    `COM_QUERY`、`COM_STMT_PREPARE` + `COM_STMT_EXECUTE` 预处理语句缓存命中以及会话级 `BEGIN`/`COMMIT`/`ROLLBACK` 事务！
+module e_mysql_test.
+import e_mysql.
+import mysql_proto.
+import mysql_sql.
+import std.binary.
+import std.crypto.
+import std.io.
+import std.maps.
+import std.string.
+import std.tcp.
+import std.test.
+import std.time.
+import std.vec.
+
+extract_port_from_addr(addr: String): Result<u64, String> ->
+    parts = string:split(addr, ":", 'all'),
+    n = len(clone(parts)),
+    if n < 2 -> return Err("invalid sockname ${addr}") end,
+    pstr = clone(parts[n - 1]),
+    case string:to_integer(pstr) of
+        Ok({iv, _}) -> begin
+            raw = <<iv:64/big-signed>>,
+            case raw of <<uv:64/big-unsigned>> -> Ok(uv); _ -> Err("port cast failed") end
+        end;
+        Err(e) -> Err(e)
+    end.
+
+actor MockMysqlConnServer {
+    state {
+        served: bool = false
+    }
+
+    ServeOne(listener: u64, conn_id: u64, expected_user: String, expected_pw: String) ->
+        scramble = <<"12345678901234567890">>,
+        case tcp:accept_timeout(listener, 8000) of
+            Err(_) -> {};
+            Ok(sock) -> begin
+                _ = handle_mock_mysql_conn(sock, conn_id, scramble, expected_user, expected_pw),
+                _ = tcp:close(sock),
+                state.served = true
+            end
+        end.
+}
+
+handle_mock_mysql_conn(sock: u64, conn_id: u64, scramble: Binary, exp_user: String, exp_pw: String): Result<bool, String> ->
+    hs = mysql_proto::HandshakeV10 {
+        protocol_version: 10,
+        server_version: "8.0.36-cel-mock",
+        connection_id: conn_id,
+        scramble: clone(scramble),
+        capability_flags: mysql_proto:default_client_caps(true),
+        character_set: 45,
+        status_flags: 2,
+        auth_plugin_name: "mysql_native_password"
+    },
+    hs_pkt = mysql_proto:encode_handshake_v10(hs)?,
+    _ = mysql_proto:send_packet_tcp(sock, 0, hs_pkt, 10000)?,
+    {seq1, resp_bin} = mysql_proto:recv_packet_tcp(sock, 10000)?,
+    resp = mysql_proto:decode_handshake_response_41(resp_bin)?,
+    exp_token = mysql_proto:auth_native_password(exp_pw, scramble)?,
+    if clone(resp.username) != exp_user orelse (not crypto:hash_equals(clone(resp.auth_response), exp_token)) ->
+        err_p = mysql_proto:encode_err_packet(1045, "28000", "Access denied")?,
+        _ = mysql_proto:send_packet_tcp(sock, seq1 + 1, err_p, 10000)?,
+        return Ok(false)
+    end,
+    ok_p = mysql_proto:encode_ok_packet(0, 0, 2, 0)?,
+    _ = mysql_proto:send_packet_tcp(sock, seq1 + 1, ok_p, 10000)?,
+
+    running = true,
+    next_stmt_id: u64 = 100,
+    while running {
+        case mysql_proto:recv_packet_tcp(sock, 10000) of
+            Err(_) -> running = false;
+            Ok({cseq, cmd_pkt}) -> begin
+                if len(clone(cmd_pkt)) == 0 ->
+                    running = false;
+                _ -> begin
+                    cmd = cmd_pkt[0],
+                    if cmd == 1 ->
+                        running = false;
+                    cmd == 14 -> begin
+                        pong_p = mysql_proto:encode_ok_packet(0, 0, 2, 0)?,
+                        _ = mysql_proto:send_packet_tcp(sock, cseq + 1, pong_p, 10000)?
+                    end;
+                    cmd == 3 -> begin
+                        sql_txt = binary:to_utf8(binary_slice(clone(cmd_pkt), 1, len(cmd_pkt)))?,
+                        if string:contains(clone(sql_txt), "FAIL_TX") -> begin
+                            dup_p = mysql_proto:encode_err_packet(1062, "23000", "Duplicate entry")?,
+                            _ = mysql_proto:send_packet_tcp(sock, cseq + 1, dup_p, 10000)?
+                        end;
+                        string:starts_with(clone(sql_txt), "SELECT") -> begin
+                            col_cnt_p = mysql_proto:encode_lenenc_int(2)?,
+                            c1_p = mysql_proto:encode_column_def_41("id", 8)?,
+                            c2_p = mysql_proto:encode_column_def_41("name", 253)?,
+                            r1 = mysql_proto:encode_text_result_row(vec:from([Some("101"), Some("DragonKnight")]))?,
+                            r2 = mysql_proto:encode_text_result_row(vec:from([Some("102"), None]))?,
+                            _ = mysql_proto:send_packet_tcp(sock, cseq + 1, col_cnt_p, 10000)?,
+                            _ = mysql_proto:send_packet_tcp(sock, cseq + 2, c1_p, 10000)?,
+                            _ = mysql_proto:send_packet_tcp(sock, cseq + 3, c2_p, 10000)?,
+                            _ = mysql_proto:send_packet_tcp(sock, cseq + 4, r1, 10000)?,
+                            _ = mysql_proto:send_packet_tcp(sock, cseq + 5, r2, 10000)?,
+                            _ = mysql_proto:send_packet_tcp(sock, cseq + 6, <<254:8, 0:16, 2:16, 0:16>>, 10000)?
+                        end;
+                        _ -> begin
+                            qok_p = mysql_proto:encode_ok_packet(1, 77, 2, 0)?,
+                            _ = mysql_proto:send_packet_tcp(sock, cseq + 1, qok_p, 10000)?
+                        end
+                        end
+                    end;
+                    cmd == 22 -> begin
+                        sql_p = binary:to_utf8(binary_slice(clone(cmd_pkt), 1, len(cmd_pkt)))?,
+                        qcnt: u64 = 0,
+                        qi: u64 = 0,
+                        while qi < string:length(clone(sql_p)) {
+                            if string:byte_at(clone(sql_p), qi) == 63 -> qcnt += 1 end,
+                            qi += 1
+                        },
+                        next_stmt_id += 1,
+                        is_sel = string:starts_with(sql_p, "SELECT"),
+                        ncols: u64 = if is_sel -> 2; _ -> 0 end,
+                        pok_p = mysql_proto:encode_stmt_prepare_ok(next_stmt_id, ncols, qcnt)?,
+                        _ = mysql_proto:send_packet_tcp(sock, cseq + 1, pok_p, 10000)?,
+                        sq = cseq + 2,
+                        pi: u64 = 0,
+                        while pi < qcnt {
+                            pdef_p = mysql_proto:encode_column_def_41("?", 253)?,
+                            _ = mysql_proto:send_packet_tcp(sock, sq, pdef_p, 10000)?,
+                            sq += 1,
+                            pi += 1
+                        },
+                        ci: u64 = 0,
+                        while ci < ncols {
+                            cdef_p = mysql_proto:encode_column_def_41("col", 253)?,
+                            _ = mysql_proto:send_packet_tcp(sock, sq, cdef_p, 10000)?,
+                            sq += 1,
+                            ci += 1
+                        }
+                    end;
+                    cmd == 23 -> begin
+                        eok_p = mysql_proto:encode_ok_packet(1, 88, 2, 0)?,
+                        _ = mysql_proto:send_packet_tcp(sock, cseq + 1, eok_p, 10000)?
+                    end;
+                    _ -> begin
+                        dok_p = mysql_proto:encode_ok_packet(0, 0, 2, 0)?,
+                        _ = mysql_proto:send_packet_tcp(sock, cseq + 1, dok_p, 10000)?
+                    end
+                    end
+                end end
+            end
+        end
+    },
+    Ok(true).
+
+test_wire_protocol_v10_codecs_and_auth_plugins(): Result<bool, String> ->
+    vals: Vec<u64> = vec:from([0, 250, 251, 65535, 65536, 16777215, 16777216, 9876543210]),
+    i: u64 = 0,
+    while i < len(clone(vals)) {
+        v = vals[i],
+        enc = mysql_proto:encode_lenenc_int(v)?,
+        {dec, consumed} = mysql_proto:decode_lenenc_int(clone(enc), 0)?,
+        _ = test:assert_eq_u64(dec, v, "lenenc_int roundtrip")?,
+        _ = test:assert_eq_u64(consumed, len(enc), "lenenc_int exact byte length")?,
+        i += 1
+    },
+
+    sc = <<"abcdefgh123456789012">>,
+    t_nat = mysql_proto:auth_native_password("s3cr3t!", clone(sc))?,
+    t_sha2 = mysql_proto:auth_caching_sha2("s3cr3t!", clone(sc))?,
+    _ = test:assert_eq_u64(len(t_nat), 20, "mysql_native_password token is 20 bytes")?,
+    _ = test:assert_eq_u64(len(t_sha2), 32, "caching_sha2_password token is 32 bytes")?,
+
+    hs = mysql_proto::HandshakeV10 {
+        protocol_version: 10,
+        server_version: "8.0.36",
+        connection_id: 42,
+        scramble: clone(sc),
+        capability_flags: mysql_proto:default_client_caps(true),
+        character_set: 45,
+        status_flags: 2,
+        auth_plugin_name: "caching_sha2_password"
+    },
+    hs_enc = mysql_proto:encode_handshake_v10(hs)?,
+    hs_dec = mysql_proto:decode_handshake_v10(hs_enc)?,
+    _ = test:assert_eq_str(hs_dec.server_version, "8.0.36", "HandshakeV10 version")?,
+    _ = test:assert_eq_u64(hs_dec.connection_id, 42, "HandshakeV10 conn_id")?,
+    _ = test:assert_true(crypto:hash_equals(hs_dec.scramble, sc), "HandshakeV10 20B scramble preserved")?,
+    _ = test:assert_eq_str(hs_dec.auth_plugin_name, "caching_sha2_password", "HandshakeV10 plugin preserved")?,
+    Ok(true).
+
+test_parameterized_sql_json_upsert_and_injection_guard(): Result<bool, String> ->
+    inj_res = mysql_sql:quote_ident("users`; DROP TABLE users;--"),
+    _ = test:assert_true(case inj_res of Err(_) -> true; Ok(_) -> false end, "SQL identifier injection blocked")?,
+
+    empty_grp: Vec<String> = vec:new(),
+    opts = mysql_sql::SelectOpts {
+        fields: vec:from(["id", "name", "profile"]),
+        order_by: vec:from([{"id", false}]),
+        group_by: empty_grp,
+        limit: 20,
+        offset: 40,
+        for_update: true
+    },
+    conds = vec:from([
+        mysql_sql::WhereCond::Cmp({"level", ">=", mysql_proto::SqlParam::Int(30)}),
+        mysql_sql::WhereCond::InList({"guild_id", vec:from([mysql_proto::SqlParam::Int(1), mysql_proto::SqlParam::Int(2)])}),
+        mysql_sql::WhereCond::JsonKeyCmp({"profile", "vip", "=", mysql_proto::SqlParam::Text("true")})
+    ]),
+    {sql, params} = mysql_sql:build_select("players", conds, opts)?,
+    _ = test:assert_eq_u64(len(params), 4, "4 bound parameters extracted safely")?,
+    _ = test:assert_true(string:contains(clone(sql), "JSON_UNQUOTE(JSON_EXTRACT(`profile`, '$.vip')) = ?"), "JSON path compiled")?,
+    _ = test:assert_true(string:ends_with(sql, "ORDER BY `id` DESC LIMIT 20 OFFSET 40 FOR UPDATE"), "pagination & locking compiled")?,
+
+    {usql, uparams} = mysql_sql:build_batch_insert(
+        "players",
+        vec:from(["id", "gold"]),
+        vec:from([
+            vec:from([mysql_proto::SqlParam::Int(1), mysql_proto::SqlParam::Int(100)]),
+            vec:from([mysql_proto::SqlParam::Int(2), mysql_proto::SqlParam::Int(200)])
+        ]),
+        true
+    )?,
+    _ = test:assert_eq_u64(len(uparams), 4, "batch upsert bound 4 params")?,
+    _ = test:assert_true(string:contains(usql, "ON DUPLICATE KEY UPDATE `id` = VALUES(`id`), `gold` = VALUES(`gold`)"), "ON DUPLICATE KEY UPDATE clause")?,
+    Ok(true).
+
+test_live_tcp_pool_prepared_cache_and_transactions(): Result<bool, String> ->
+    _ = e_mysql:shutdown(),
+    listener = tcp:listen("127.0.0.1:0")?,
+    defer { _ = tcp:close(listener) },
+    addr = tcp:sockname(listener)?,
+    port = extract_port_from_addr(addr)?,
+
+    // 共享 listener 启动 2 个并发连接服务 Actor，与 2 连接池持久并发交互
+    srv1 = spawn(MockMysqlConnServer),
+    srv2 = spawn(MockMysqlConnServer),
+    defer {
+        stop(srv1, MockMysqlConnServer),
+        stop(srv2, MockMysqlConnServer)
+    },
+    send(clone(srv1), MockMysqlConnServer::ServeOne(listener, 1, "game_srv", "cer_pw_2026")),
+    send(clone(srv2), MockMysqlConnServer::ServeOne(listener, 2, "game_srv", "cer_pw_2026")),
+
+    _ = e_mysql:start("127.0.0.1", port, "game_srv", "cer_pw_2026", "game_db", 2)?,
+    defer { _ = e_mysql:shutdown() },
+
+    ping_ok = e_mysql:ping()?,
+    _ = test:assert_true(ping_ok, "COM_PING over live TCP succeeded")?,
+
+    // 1. SELECT 文本结果集解析（含 NULL 单元格 0xfb）
+    empty_conds: Vec<mysql_sql::WhereCond> = vec:new(),
+    sel_opts = mysql_sql:default_select_opts(),
+    rows = e_mysql:select_rows("players", empty_conds, sel_opts)?,
+    _ = test:assert_eq_u64(len(clone(rows)), 2, "2 rows decoded from live TCP ResultSet")?,
+    r0_name = maps:get_or(clone(rows[0]), "name", None) ?? "",
+    _ = test:assert_eq_str(r0_name, "DragonKnight", "row 0 column 'name' == DragonKnight")?,
+    r1_null = maps:get_or(clone(rows[1]), "name", Some("non-null")),
+    _ = test:assert_true((case r1_null of None -> true; Some(_) -> false end), "row 1 NULL column decoded as None")?,
+
+    // 2. 连续对 2 连接池执行 6 次相同参数化 INSERT -> 前 2 次各触发 PREPARE，后 4 次必须命中连接本地 stmt_cache！
+    t0 = time:monotonic_ms(),
+    k: i64 = 1,
+    while k <= 6 {
+        ins_cols: Vec<{String, mysql_proto::SqlParam}> = vec:from([
+            {"id", mysql_proto::SqlParam::Int(k)},
+            {"name", mysql_proto::SqlParam::Text("Hero")}
+        ]),
+        qr = e_mysql:insert("players", ins_cols)?,
+        _ = test:assert_eq_u64(qr.last_insert_id, 88, "COM_STMT_EXECUTE OK last_insert_id == 88")?,
+        k += 1
+    },
+    st = e_mysql:pool_status()?,
+    _ = test:assert_eq_u64(st.active_workers, 2, "2 active pool workers")?,
+    _ = test:assert_eq_u64(st.prepared_hits, 4, "4 prepared statement cache hits across 2 workers")?,
+
+    // 3. 会话级事务提交与异常自动 ROLLBACK
+    empty_p1: Vec<mysql_proto::SqlParam> = vec:new(),
+    tx_p2: Vec<mysql_proto::SqlParam> = vec:from([mysql_proto::SqlParam::Int(9), mysql_proto::SqlParam::Text("TxHero")]),
+    tx_stmts_ok: Vec<{String, Vec<mysql_proto::SqlParam>}> = vec:from([
+        {"UPDATE `players` SET `gold` = 500 WHERE `id` = 1", empty_p1},
+        {"INSERT INTO `players` (`id`, `name`) VALUES (?, ?)", tx_p2}
+    ]),
+    tx_ok = e_mysql:transaction(tx_stmts_ok)?,
+    _ = test:assert_eq_u64(len(tx_ok), 2, "2 statements committed in transaction")?,
+
+    empty_f1: Vec<mysql_proto::SqlParam> = vec:new(),
+    empty_f2: Vec<mysql_proto::SqlParam> = vec:new(),
+    tx_stmts_fail: Vec<{String, Vec<mysql_proto::SqlParam>}> = vec:from([
+        {"UPDATE `players` SET `gold` = 0 WHERE `id` = 1", empty_f1},
+        {"INSERT FAIL_TX", empty_f2}
+    ]),
+    tx_fail = e_mysql:transaction(tx_stmts_fail),
+    _ = test:assert_true(case tx_fail of Err(e) -> string:contains(e, "Duplicate entry"); Ok(_) -> false end, "failed tx auto-rolled back and surfaced error")?,
+    dt = time:monotonic_ms() - t0,
+    io:println("  [bench] eMysql live TCP v10 pool (handshake + prepared cache + tx) verified in ${dt} ms"),
+    Ok(true).

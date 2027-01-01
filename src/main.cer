@@ -1,0 +1,16 @@
+//! `eMysql` CLI 协议与 SQL 构建自检入口。
+module main.
+import mysql_proto.
+import mysql_sql.
+import std.io.
+import std.vec.
+export [main/0].
+
+main(): Result<String, String> ->
+    {sql, params} = mysql_sql:build_select(
+        "players",
+        vec:from([mysql_sql::WhereCond::Cmp({"level", ">=", mysql_proto::SqlParam::Int(10)})]),
+        mysql_sql:default_select_opts()
+    )?,
+    io:println("eMysql v0.1.0 ready: sample SQL = ${sql} (params=${len(params)})"),
+    Ok("ok").

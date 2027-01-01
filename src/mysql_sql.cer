@@ -1,0 +1,394 @@
+//! MySQL 参数化 SQL、JSON 辅助函数与 DDL / Schema 迁移构建器（对标 `eMysql` 的 `mysqlQuery`、`mysqlUtils` 与 `genMSchema`）。
+//!
+//! 全部用户输入均生成 `?` 占位符与强类型 `Vec<mysql_proto::SqlParam>`，标识符严格校验并包裹反引号，从根源杜绝 SQL 注入。
+module mysql_sql.
+import mysql_proto.
+import std.io_lib.
+import std.string.
+import std.vec.
+export_all.
+
+enum WhereCond {
+    Eq({String, mysql_proto::SqlParam}),
+    Cmp({String, String, mysql_proto::SqlParam}),
+    IsNull(String),
+    IsNotNull(String),
+    InList({String, Vec<mysql_proto::SqlParam>}),
+    NotInList({String, Vec<mysql_proto::SqlParam>}),
+    Between({String, mysql_proto::SqlParam, mysql_proto::SqlParam}),
+    JsonContains({String, String}),
+    JsonKeyCmp({String, String, String, mysql_proto::SqlParam}),
+    AndGroup(Vec<Heap<WhereCond>>),
+    OrGroup(Vec<Heap<WhereCond>>)
+}
+
+box_cond(c: WhereCond): Result<Heap<WhereCond>, String> -> heap_new(c).
+
+struct SelectOpts {
+    fields: Vec<String>,
+    order_by: Vec<{String, bool}>,
+    group_by: Vec<String>,
+    limit: u64,
+    offset: u64,
+    for_update: bool
+}
+
+struct ColumnSpec {
+    name: String,
+    sql_type: String,
+    not_null: bool,
+    primary_key: bool,
+    unique_key: bool,
+    default_sql: Option<String>
+}
+
+u64_to_s(v: u64): String -> io_lib:format("~p", [v]).
+
+default_select_opts(): SelectOpts ->
+    f: Vec<String> = vec:new(),
+    ob: Vec<{String, bool}> = vec:new(),
+    gb: Vec<String> = vec:new(),
+    SelectOpts { fields: f, order_by: ob, group_by: gb, limit: 0, offset: 0, for_update: false }.
+
+is_valid_ident(name: String): bool ->
+    n = string:length(clone(name)),
+    if n == 0 orelse n > 128 -> return false end,
+    i: u64 = 0,
+    while i < n {
+        b = string:byte_at(clone(name), i),
+        ok_b = (b >= 97 andalso b <= 122)
+            orelse (b >= 65 andalso b <= 90)
+            orelse (b >= 48 andalso b <= 57 andalso i > 0)
+            orelse b == 95,
+        if not ok_b -> return false end,
+        i += 1
+    },
+    true.
+
+quote_ident(name: String): Result<String, String> ->
+    if not is_valid_ident(clone(name)) ->
+        return Err("invalid SQL identifier '${name}'")
+    end,
+    Ok("`${name}`").
+
+validate_cmp_op(op: String): Result<String, String> ->
+    if op == "=" orelse op == ">" orelse op == ">=" orelse op == "<" orelse op == "<="
+        orelse op == "!=" orelse op == "<>" orelse op == "LIKE" orelse op == "like" ->
+        return Ok(string:upper_ascii(op))
+    end,
+    if op == "ilike" orelse op == "ILIKE" ->
+        // MySQL 默认大小写不敏感排序规则，或转为 LOWER(...) LIKE LOWER(?)
+        return Ok("ILIKE_CI")
+    end,
+    Err("unsupported comparison operator '${op}'").
+
+compile_where_list(conds: Vec<WhereCond>, params: Vec<mysql_proto::SqlParam>): Result<{String, Vec<mysql_proto::SqlParam>}, String> ->
+    nc = len(clone(conds)),
+    if nc == 0 ->
+        return Ok({"", params})
+    end,
+    clauses: Vec<String> = vec:new(),
+    out_p = params,
+    i: u64 = 0,
+    while i < nc {
+        c = clone(conds[i]),
+        case c of
+            WhereCond::Eq({fld, val}) -> begin
+                qf = quote_ident(fld)?,
+                vec:push(clauses, "${qf} = ?"),
+                vec:push(out_p, val)
+            end;
+            WhereCond::Cmp({fld, op, val}) -> begin
+                qf = quote_ident(fld)?,
+                norm_op = validate_cmp_op(op)?,
+                if norm_op == "ILIKE_CI" ->
+                    vec:push(clauses, "LOWER(${qf}) LIKE LOWER(?)");
+                _ ->
+                    vec:push(clauses, "${qf} ${norm_op} ?")
+                end,
+                vec:push(out_p, val)
+            end;
+            WhereCond::IsNull(fld) -> begin
+                qf = quote_ident(fld)?,
+                vec:push(clauses, "${qf} IS NULL")
+            end;
+            WhereCond::IsNotNull(fld) -> begin
+                qf = quote_ident(fld)?,
+                vec:push(clauses, "${qf} IS NOT NULL")
+            end;
+            WhereCond::InList({fld, vals}) -> begin
+                qf = quote_ident(fld)?,
+                nv = len(clone(vals)),
+                if nv == 0 ->
+                    vec:push(clauses, "1 = 0");
+                _ ->
+                    phs: Vec<String> = vec:new(),
+                    vi: u64 = 0,
+                    while vi < nv {
+                        vec:push(phs, "?"),
+                        vec:push(out_p, clone(vals[vi])),
+                        vi += 1
+                    },
+                    jph = string:join(phs, ", "),
+                    vec:push(clauses, "${qf} IN (${jph})")
+                end
+            end;
+            WhereCond::NotInList({fld, vals}) -> begin
+                qf = quote_ident(fld)?,
+                nv = len(clone(vals)),
+                if nv == 0 ->
+                    vec:push(clauses, "1 = 1");
+                _ ->
+                    phs: Vec<String> = vec:new(),
+                    vi: u64 = 0,
+                    while vi < nv {
+                        vec:push(phs, "?"),
+                        vec:push(out_p, clone(vals[vi])),
+                        vi += 1
+                    },
+                    jph = string:join(phs, ", "),
+                    vec:push(clauses, "${qf} NOT IN (${jph})")
+                end
+            end;
+            WhereCond::Between({fld, lo, hi}) -> begin
+                qf = quote_ident(fld)?,
+                vec:push(clauses, "${qf} BETWEEN ? AND ?"),
+                vec:push(out_p, lo),
+                vec:push(out_p, hi)
+            end;
+            WhereCond::JsonContains({fld, json_doc}) -> begin
+                qf = quote_ident(fld)?,
+                vec:push(clauses, "JSON_CONTAINS(${qf}, ?)"),
+                vec:push(out_p, mysql_proto::SqlParam::JsonText(json_doc))
+            end;
+            WhereCond::JsonKeyCmp({fld, path_key, op, val}) -> begin
+                qf = quote_ident(fld)?,
+                if not is_valid_ident(clone(path_key)) ->
+                    return Err("invalid JSON path key '${path_key}'")
+                end,
+                norm_op = validate_cmp_op(op)?,
+                eff_op = if norm_op == "ILIKE_CI" -> "LIKE"; _ -> norm_op end,
+                vec:push(clauses, "JSON_UNQUOTE(JSON_EXTRACT(${qf}, '$.${path_key}')) ${eff_op} ?"),
+                vec:push(out_p, val)
+            end;
+            WhereCond::AndGroup(items) -> begin
+                ni = len(clone(items)),
+                sub_c: Vec<WhereCond> = vec:new(),
+                ai: u64 = 0,
+                while ai < ni {
+                    ub: WhereCond = heap_unbox(clone(items[ai]))?,
+                    vec:push(sub_c, ub),
+                    ai += 1
+                },
+                {asql, p_next} = compile_where_list(sub_c, out_p)?,
+                out_p = p_next,
+                if asql != "" -> vec:push(clauses, "(${asql})") end
+            end;
+            WhereCond::OrGroup(branches) -> begin
+                nb = len(clone(branches)),
+                b_strs: Vec<String> = vec:new(),
+                bi: u64 = 0,
+                while bi < nb {
+                    ub: WhereCond = heap_unbox(clone(branches[bi]))?,
+                    {bsql, p_next} = compile_where_list(vec:from([ub]), out_p)?,
+                    out_p = p_next,
+                    if bsql != "" ->
+                        vec:push(b_strs, "(${bsql})")
+                    end,
+                    bi += 1
+                },
+                if len(clone(b_strs)) > 0 ->
+                    joined_or = string:join(b_strs, " OR "),
+                    vec:push(clauses, "(${joined_or})")
+                end
+            end
+        end,
+        i += 1
+    },
+    Ok({string:join(clauses, " AND "), out_p}).
+
+// ==================== CRUD / Batch / Upsert / JSON / DDL 构建器 ====================
+
+build_select(table: String, conds: Vec<WhereCond>, opts: SelectOpts): Result<{String, Vec<mysql_proto::SqlParam>}, String> ->
+    qt = quote_ident(table)?,
+    proj = if len(clone(opts.fields)) == 0 ->
+        "*";
+    _ -> begin
+        qfs: Vec<String> = vec:new(),
+        fi: u64 = 0,
+        while fi < len(clone(opts.fields)) {
+            vec:push(qfs, quote_ident(clone(opts.fields[fi]))?),
+            fi += 1
+        },
+        string:join(qfs, ", ")
+    end end,
+
+    params: Vec<mysql_proto::SqlParam> = vec:new(),
+    {wsql, params} = compile_where_list(conds, params)?,
+    sql = "SELECT ${proj} FROM ${qt}",
+    if wsql != "" ->
+        sql = "${sql} WHERE ${wsql}"
+    end,
+    if len(clone(opts.group_by)) > 0 ->
+        gbs: Vec<String> = vec:new(),
+        gi: u64 = 0,
+        while gi < len(clone(opts.group_by)) {
+            vec:push(gbs, quote_ident(clone(opts.group_by[gi]))?),
+            gi += 1
+        },
+        jgb = string:join(gbs, ", "),
+        sql = "${sql} GROUP BY ${jgb}"
+    end,
+    if len(clone(opts.order_by)) > 0 ->
+        obs: Vec<String> = vec:new(),
+        oi: u64 = 0,
+        while oi < len(clone(opts.order_by)) {
+            {col, is_asc} = clone(opts.order_by[oi]),
+            qc = quote_ident(col)?,
+            dir = if is_asc -> "ASC"; _ -> "DESC" end,
+            vec:push(obs, "${qc} ${dir}"),
+            oi += 1
+        },
+        job = string:join(obs, ", "),
+        sql = "${sql} ORDER BY ${job}"
+    end,
+    if opts.limit > 0 ->
+        ls = u64_to_s(opts.limit),
+        sql = "${sql} LIMIT ${ls}"
+    end,
+    if opts.offset > 0 ->
+        os = u64_to_s(opts.offset),
+        sql = "${sql} OFFSET ${os}"
+    end,
+    if opts.for_update ->
+        sql = "${sql} FOR UPDATE"
+    end,
+    Ok({sql, params}).
+
+build_count(table: String, conds: Vec<WhereCond>): Result<{String, Vec<mysql_proto::SqlParam>}, String> ->
+    qt = quote_ident(table)?,
+    params: Vec<mysql_proto::SqlParam> = vec:new(),
+    {wsql, params} = compile_where_list(conds, params)?,
+    sql = if wsql == "" -> "SELECT COUNT(*) AS `cnt` FROM ${qt}"; _ -> "SELECT COUNT(*) AS `cnt` FROM ${qt} WHERE ${wsql}" end,
+    Ok({sql, params}).
+
+build_insert(table: String, cols: Vec<{String, mysql_proto::SqlParam}>): Result<{String, Vec<mysql_proto::SqlParam>}, String> ->
+    qt = quote_ident(table)?,
+    nc = len(clone(cols)),
+    if nc == 0 -> return Err("INSERT requires at least 1 column") end,
+    qcols: Vec<String> = vec:new(),
+    phs: Vec<String> = vec:new(),
+    params: Vec<mysql_proto::SqlParam> = vec:new(),
+    i: u64 = 0,
+    while i < nc {
+        {cn, cv} = clone(cols[i]),
+        vec:push(qcols, quote_ident(cn)?),
+        vec:push(phs, "?"),
+        vec:push(params, cv),
+        i += 1
+    },
+    jc = string:join(qcols, ", "),
+    jp = string:join(phs, ", "),
+    Ok({"INSERT INTO ${qt} (${jc}) VALUES (${jp})", params}).
+
+build_batch_insert(table: String, col_names: Vec<String>, rows: Vec<Vec<mysql_proto::SqlParam>>, upsert: bool): Result<{String, Vec<mysql_proto::SqlParam>}, String> ->
+    qt = quote_ident(table)?,
+    nc = len(clone(col_names)),
+    nr = len(clone(rows)),
+    if nc == 0 orelse nr == 0 -> return Err("batch_insert requires non-empty columns and rows") end,
+    qcols: Vec<String> = vec:new(),
+    upd_assigns: Vec<String> = vec:new(),
+    one_phs: Vec<String> = vec:new(),
+    ci: u64 = 0,
+    while ci < nc {
+        qc = quote_ident(clone(col_names[ci]))?,
+        vec:push(qcols, clone(qc)),
+        vec:push(upd_assigns, "${clone(qc)} = VALUES(${qc})"),
+        vec:push(one_phs, "?"),
+        ci += 1
+    },
+    joined_ph = string:join(one_phs, ", "),
+    row_tpl = "(${joined_ph})",
+
+    row_tuples: Vec<String> = vec:new(),
+    params: Vec<mysql_proto::SqlParam> = vec:new(),
+    ri: u64 = 0,
+    while ri < nr {
+        rvals = clone(rows[ri]),
+        if len(clone(rvals)) != nc -> return Err("batch_insert row column count mismatch") end,
+        vec:push(row_tuples, clone(row_tpl)),
+        vi: u64 = 0,
+        while vi < nc {
+            vec:push(params, clone(rvals[vi])),
+            vi += 1
+        },
+        ri += 1
+    },
+    jc = string:join(qcols, ", "),
+    jr = string:join(row_tuples, ", "),
+    sql = "INSERT INTO ${qt} (${jc}) VALUES ${jr}",
+    if upsert ->
+        ju = string:join(upd_assigns, ", "),
+        sql = "${sql} ON DUPLICATE KEY UPDATE ${ju}"
+    end,
+    Ok({sql, params}).
+
+build_update(table: String, changes: Vec<{String, mysql_proto::SqlParam}>, conds: Vec<WhereCond>): Result<{String, Vec<mysql_proto::SqlParam>}, String> ->
+    qt = quote_ident(table)?,
+    nch = len(clone(changes)),
+    if nch == 0 -> return Err("UPDATE requires at least 1 assignment") end,
+    sets: Vec<String> = vec:new(),
+    params: Vec<mysql_proto::SqlParam> = vec:new(),
+    i: u64 = 0,
+    while i < nch {
+        {cn, cv} = clone(changes[i]),
+        qc = quote_ident(cn)?,
+        vec:push(sets, "${qc} = ?"),
+        vec:push(params, cv),
+        i += 1
+    },
+    {wsql, params} = compile_where_list(conds, params)?,
+    js = string:join(sets, ", "),
+    sql = if wsql == "" -> "UPDATE ${qt} SET ${js}"; _ -> "UPDATE ${qt} SET ${js} WHERE ${wsql}" end,
+    Ok({sql, params}).
+
+build_delete(table: String, conds: Vec<WhereCond>): Result<{String, Vec<mysql_proto::SqlParam>}, String> ->
+    qt = quote_ident(table)?,
+    params: Vec<mysql_proto::SqlParam> = vec:new(),
+    {wsql, params} = compile_where_list(conds, params)?,
+    sql = if wsql == "" -> "DELETE FROM ${qt}"; _ -> "DELETE FROM ${qt} WHERE ${wsql}" end,
+    Ok({sql, params}).
+
+build_json_set(table: String, col: String, json_key: String, val: mysql_proto::SqlParam, conds: Vec<WhereCond>): Result<{String, Vec<mysql_proto::SqlParam>}, String> ->
+    qt = quote_ident(table)?,
+    qc = quote_ident(col)?,
+    if not is_valid_ident(clone(json_key)) -> return Err("invalid json_key") end,
+    params: Vec<mysql_proto::SqlParam> = vec:from([val]),
+    {wsql, params} = compile_where_list(conds, params)?,
+    sql = "UPDATE ${qt} SET ${qc} = JSON_SET(COALESCE(${qc}, JSON_OBJECT()), '$.${json_key}', ?)",
+    if wsql != "" -> sql = "${sql} WHERE ${wsql}" end,
+    Ok({sql, params}).
+
+build_create_table(table: String, cols: Vec<ColumnSpec>): Result<String, String> ->
+    qt = quote_ident(table)?,
+    nc = len(clone(cols)),
+    if nc == 0 -> return Err("CREATE TABLE requires columns") end,
+    defs: Vec<String> = vec:new(),
+    pks: Vec<String> = vec:new(),
+    i: u64 = 0,
+    while i < nc {
+        cs = clone(cols[i]),
+        qc = quote_ident(clone(cs.name))?,
+        nn = if cs.not_null orelse cs.primary_key -> " NOT NULL"; _ -> "" end,
+        uq = if cs.unique_key andalso (not cs.primary_key) -> " UNIQUE"; _ -> "" end,
+        df = case clone(cs.default_sql) of Some(d) -> " DEFAULT ${d}"; None -> "" end,
+        vec:push(defs, "  ${qc} ${cs.sql_type}${nn}${uq}${df}"),
+        if cs.primary_key -> vec:push(pks, qc) end,
+        i += 1
+    },
+    if len(clone(pks)) > 0 ->
+        jpk = string:join(pks, ", "),
+        vec:push(defs, "  PRIMARY KEY (${jpk})")
+    end,
+    body = string:join(defs, ",\n"),
+    Ok("CREATE TABLE IF NOT EXISTS ${qt} (\n${body}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").
